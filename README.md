@@ -24,7 +24,7 @@ Place optional assets in the same directory as your Python script (or inside a `
 
 ```text
 .
-├── bouquet.py          # Main script (v4.11)
+├── main2.py          # Main script (v4.11)
 ├── song.mp3            # Optional audio track (.mp3, .wav, or .ogg)
 ├── Runethia.ttf        # Optional calligraphy font (.ttf or .otf)
 └── morpho.png          # Optional custom butterfly wing texture (morpho.jpg / morpho.png)
@@ -46,7 +46,7 @@ pip install numpy pygame PyOpenGL
 ## Running
 
 ```bash
-python bouquet.py
+python main2.py
 ```
 
 ## Controls
@@ -69,13 +69,13 @@ python bouquet.py
 
 ```python
 LYRIC_CUES = [
-    (0.00,  5.60, "How could this mean anything, anything else"),
-    (5.60, 10.60, "When all I dream of is your eyes"),
-    (10.60, 15.60, "All I long for is your touch"),
-    (15.60, 22.80, "And, Darlin', something tells me it's enough, hmmm"),
-    (22.80, 27.20, "You can say that I'm a fool"),
-    (27.20, 31.60, "And I don't know very much"),
-    (31.60, 38.00, "But I think they call this love..."),
+    (0.00,  4.97, "How could this mean anything, anything else"),
+    (4.97,  9.40, "When all I dream of is your eyes"),
+    (9.40, 13.32, "All I long for is your touch"),
+    (13.32, 20.25, "And, Darlin', something tells me it's enough, hmmm"),
+    (20.25, 23.50, "You can say that I'm a fool"),
+    (23.50, 26.71, "And I don't know very much"),
+    (26.71, 33.10, "But I think they call this LOVE...."),
 ]
 ```
 
