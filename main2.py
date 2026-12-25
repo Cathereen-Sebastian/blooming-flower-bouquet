@@ -1,15 +1,20 @@
 import ctypes
 import math
+import os
 import sys
 import numpy as np
 import pygame
-from pygame.locals import DOUBLEBUF, OPENGL, QUIT, KEYDOWN, K_ESCAPE, K_SPACE
+from pygame.locals import DOUBLEBUF, OPENGL, QUIT, KEYDOWN, K_ESCAPE, K_SPACE, K_g, K_v
 from OpenGL.GL import *
 from OpenGL.GLU import *
 
-# Blooming Particle Bouquet v3.4 (VBO Mesh + Subtle Vertex Granulate + Lace + Bokeh)
+# Blooming Particle Bouquet v3.8
+# - Point-cloud / stippled-mesh granulate inspired by the particle bouquet script (slightly less heavy)
+# - Brown segmented butterfly body & curved antennae + Morpho wing texture (optional local image override)
+# - Toggleable grain (G) and soft radial vignette (V)
+
 W, H = 1100, 760
-RNG = np.random.default_rng(2026)
+RNG = np.random.default_rng(12)
 
 
 def normalize_rows(v):
@@ -76,22 +81,37 @@ def merge_meshes(parts):
     )
 
 
-def apply_granulate(cols, amount=0.06, seed=2026):
-    """Add subtle deterministic per-vertex granular tooth to RGB colors."""
+def apply_granulate(verts, cols, amount=0.14, seed=2026):
+    """Balanced organic granules: slightly softer than v3.7, keeping a stippled feel."""
     if amount <= 0.0:
         return np.clip(cols, 0.0, 1.0).astype(np.float32)
     rng = np.random.default_rng(seed)
-    # Mix per-vertex luminance grain with slight chromatic speckle
-    lum = rng.normal(1.0, amount, size=(len(cols), 1)).astype(np.float32)
-    rgb_jitter = rng.normal(1.0, amount * 0.35, size=cols.shape).astype(np.float32)
-    grained = cols * lum * rgb_jitter
+    n = len(cols)
+
+    freq = rng.uniform(5.0, 9.5, size=(3,)).astype(np.float32)
+    phase = rng.uniform(0.0, 2.0 * math.pi, size=(3,)).astype(np.float32)
+    spatial = (
+        np.sin(verts[:, 0] * freq[0] + phase[0])
+        * np.cos(verts[:, 1] * freq[1] + phase[1])
+        * np.sin(verts[:, 2] * freq[2] + phase[2])
+    ).astype(np.float32)
+    patch_mod = 1.0 + (amount * 0.58) * spatial[:, None]
+
+    fine_lum = rng.normal(1.0, amount * 0.85, size=(n, 1)).astype(np.float32)
+    rgb_jitter = rng.normal(1.0, amount * 0.38, size=(n, 3)).astype(np.float32)
+
+    fleck_mask = (rng.random((n, 1)) < 0.09).astype(np.float32)
+    fleck_vals = rng.uniform(0.62, 1.28, size=(n, 1)).astype(np.float32)
+    fleck_mod = (1.0 - fleck_mask) + fleck_mask * fleck_vals
+
+    grained = cols * patch_mod * fine_lum * rgb_jitter * fleck_mod
     return np.clip(grained, 0.0, 1.0).astype(np.float32)
 
 
-def upload_vbo_mesh(mesh, alpha=1.0, grain=0.06, grain_seed=2026):
+def upload_vbo_mesh(mesh, alpha=1.0, grain=0.14, grain_seed=2026):
     verts, norms, cols, uvs, tris = mesh
     n = len(verts)
-    grained_cols = apply_granulate(cols, amount=grain, seed=grain_seed)
+    grained_cols = apply_granulate(verts, cols, amount=grain, seed=grain_seed)
 
     interleaved = np.empty((n, 12), dtype=np.float32)
     interleaved[:, 0:3] = verts
@@ -151,7 +171,6 @@ def draw_vbo_mesh(vbo_mesh, tex_id=0, shininess=28.0, spec=(0.25, 0.22, 0.24)):
 
 
 def make_lily_mesh(scale=1.0, phase=0.0):
-    """Dimmed blush-cream trumpet lily with deeper magenta stripes and pollen anthers."""
     parts = []
     nu, nv = 22, 15
     u = np.linspace(0.0, 1.0, nu)[:, None]
@@ -374,12 +393,110 @@ def create_bokeh_texture(size=64):
     return tex_id
 
 
-def create_grain_texture(size=256):
-    """Tileable monochrome film/granulate texture for subtle screen-space pass."""
-    rng = np.random.default_rng(777)
-    grain = rng.normal(128.0, 34.0, size=(size, size))
+def create_morpho_wing_texture(size=512):
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    for candidate in ("morpho.jpg", "morpho.png", "image_80fe13.jpg"):
+        path = os.path.join(base_dir, candidate)
+        if os.path.exists(path):
+            surf = pygame.image.load(path)
+            surf = pygame.transform.smoothscale(surf, (size, size))
+            rgba = pygame.image.tostring(surf, "RGBA", True)
+            tex_id = glGenTextures(1)
+            glBindTexture(GL_TEXTURE_2D, tex_id)
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE)
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR)
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR)
+            gluBuild2DMipmaps(GL_TEXTURE_2D, GL_RGBA, size, size, GL_RGBA, GL_UNSIGNED_BYTE, rgba)
+            glBindTexture(GL_TEXTURE_2D, 0)
+            return tex_id
+
+    v, u = np.mgrid[0.0:1.0:complex(size), 0.0:1.0:complex(size)]
+    rng = np.random.default_rng(909)
+
+    scales_fine = rng.normal(1.0, 0.14, size=(size, size))
+    scales_coarse = rng.normal(1.0, 0.08, size=(size // 4, size // 4))
+    scales_coarse = np.repeat(np.repeat(scales_coarse, 4, axis=0), 4, axis=1)
+    scale_mod = scales_fine * scales_coarse
+
+    core_glow = np.exp(-(((u - 0.56) * 2.1) ** 2 + ((v - 0.58) * 1.4) ** 2))
+    r = 0.015 + 0.08 * (u ** 1.4) * v + 0.12 * core_glow
+    g = 0.14 + 0.58 * (u ** 0.78) * (0.35 + 0.65 * v) + 0.24 * core_glow
+    b = 0.34 + 0.62 * (u ** 0.58) + 0.12 * core_glow
+
+    scallop = (
+        0.055 * np.sin(v * math.pi * 6.0 + 0.3)
+        + 0.028 * np.cos(v * math.pi * 13.0)
+        + 0.015 * np.sin(u * math.pi * 5.0)
+    )
+    border = np.clip((u - (0.76 + scallop)) / 0.16, 0.0, 1.0) ** 1.35
+    hinge_dark = np.exp(-((u / 0.14) ** 2)) * 0.72
+    dark_mask = np.clip(border + hinge_dark, 0.0, 1.0)
+
+    r = r * (1.0 - dark_mask) + 0.025 * dark_mask
+    g = g * (1.0 - dark_mask) + 0.022 * dark_mask
+    b = b * (1.0 - dark_mask) + 0.038 * dark_mask
+
+    vein = np.zeros_like(u)
+    for va in (0.14, 0.29, 0.45, 0.62, 0.78, 0.91):
+        curve_v = va + 0.035 * np.sin(u * math.pi) * (va - 0.5)
+        dist = np.abs(v - curve_v)
+        vein = np.maximum(vein, np.exp(-(dist ** 2) * 3200.0) * np.clip(u * 1.15, 0.0, 1.0))
+    cross = np.exp(-(((u - 0.42) ** 2) * 1800.0)) * np.clip(v * (1.0 - v) * 4.0, 0.0, 1.0)
+    vein = np.maximum(vein, cross * 0.42)
+
+    r *= (1.0 - 0.55 * vein)
+    g *= (1.0 - 0.42 * vein)
+    b *= (1.0 - 0.28 * vein)
+
+    white_dots = np.zeros_like(u)
+    for dv, du, rad in [
+        (0.93, 0.89, 0.016), (0.85, 0.92, 0.018), (0.76, 0.94, 0.015),
+        (0.65, 0.94, 0.017), (0.53, 0.93, 0.014), (0.41, 0.92, 0.016),
+        (0.28, 0.90, 0.013), (0.17, 0.88, 0.012),
+    ]:
+        d2 = ((v - dv) / rad) ** 2 + ((u - du) / (rad * 0.9)) ** 2
+        white_dots = np.maximum(white_dots, np.exp(-d2 * 2.8) * rng.uniform(0.75, 1.0))
+
+    amber_dots = np.zeros_like(u)
+    for dv, du, rad in [(0.34, 0.87, 0.022), (0.24, 0.86, 0.024), (0.14, 0.84, 0.020)]:
+        d2 = ((v - dv) / rad) ** 2 + ((u - du) / (rad * 0.95)) ** 2
+        amber_dots = np.maximum(amber_dots, np.exp(-d2 * 2.5))
+
+    r = np.clip(r * scale_mod + 0.82 * white_dots + 0.78 * amber_dots, 0.0, 1.0)
+    g = np.clip(g * scale_mod + 0.85 * white_dots + 0.20 * amber_dots, 0.0, 1.0)
+    b = np.clip(b * scale_mod + 0.90 * white_dots + 0.06 * amber_dots, 0.0, 1.0)
+
+    span_curve = 0.93 + 0.045 * np.sin(v * math.pi * 6.0) - 0.14 * ((1.0 - v) ** 2.4)
+    alpha_u = 1.0 - np.clip((u - span_curve) / 0.055, 0.0, 1.0)
+    alpha_v = np.clip((v - 0.05) / 0.10, 0.0, 1.0) * (1.0 - np.clip((v - 0.96) / 0.04, 0.0, 1.0))
+    alpha = np.clip(alpha_u * alpha_v, 0.0, 1.0)
+
     rgba = np.empty((size, size, 4), dtype=np.uint8)
+    rgba[..., 0] = (r * 255).astype(np.uint8)
+    rgba[..., 1] = (g * 255).astype(np.uint8)
+    rgba[..., 2] = (b * 255).astype(np.uint8)
+    rgba[..., 3] = (alpha * 255).astype(np.uint8)
+
+    tex_id = glGenTextures(1)
+    glBindTexture(GL_TEXTURE_2D, tex_id)
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE)
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR)
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR)
+    gluBuild2DMipmaps(GL_TEXTURE_2D, GL_RGBA, size, size, GL_RGBA, GL_UNSIGNED_BYTE, rgba)
+    glBindTexture(GL_TEXTURE_2D, 0)
+    return tex_id
+
+
+def create_grain_texture(size=256):
+    rng = np.random.default_rng(777)
+    fine = rng.normal(0.0, 1.0, size=(size, size))
+    mid = rng.normal(0.0, 1.0, size=(size // 2, size // 2))
+    mid = np.repeat(np.repeat(mid, 2, axis=0), 2, axis=1)
+    grain = 128.0 + 36.0 * (0.65 * fine + 0.45 * mid)
     vals = np.clip(grain, 0, 255).astype(np.uint8)
+    rgba = np.empty((size, size, 4), dtype=np.uint8)
     rgba[..., :3] = vals[..., None]
     rgba[..., 3] = 255
 
@@ -394,12 +511,32 @@ def create_grain_texture(size=256):
     return tex_id
 
 
-def draw_screen_grain(grain_tex, elapsed, strength=0.055):
-    """Overlay a subtle animated grain pass in screen space."""
+def create_vignette_texture(size=256):
+    y, x = np.mgrid[-1.0:1.0:complex(size), -1.0:1.0:complex(size)]
+    aspect_x = x * (W / H)
+    r = np.sqrt(0.62 * (aspect_x ** 2) + 0.85 * (y ** 2))
+    vig = np.clip((r - 0.58) / 0.78, 0.0, 1.0) ** 1.75
+    rgba = np.empty((size, size, 4), dtype=np.uint8)
+    rgba[..., 0] = 6
+    rgba[..., 1] = 4
+    rgba[..., 2] = 14
+    rgba[..., 3] = (vig * 215).astype(np.uint8)
+
+    tex_id = glGenTextures(1)
+    glBindTexture(GL_TEXTURE_2D, tex_id)
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE)
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR)
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR)
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, size, size, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba)
+    glBindTexture(GL_TEXTURE_2D, 0)
+    return tex_id
+
+
+def draw_screen_post(grain_tex, vignette_tex, elapsed, grain_strength, show_vignette):
     glDisable(GL_LIGHTING)
     glDisable(GL_DEPTH_TEST)
     glEnable(GL_TEXTURE_2D)
-    glBindTexture(GL_TEXTURE_2D, grain_tex)
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
 
     glMatrixMode(GL_PROJECTION)
@@ -411,18 +548,29 @@ def draw_screen_grain(grain_tex, elapsed, strength=0.055):
     glPushMatrix()
     glLoadIdentity()
 
-    u_off = (elapsed * 0.37) % 1.0
-    v_off = (elapsed * 0.53) % 1.0
-    tiles_x = W / 256.0
-    tiles_y = H / 256.0
+    if show_vignette and vignette_tex:
+        glBindTexture(GL_TEXTURE_2D, vignette_tex)
+        glColor4f(1.0, 1.0, 1.0, 0.88)
+        glBegin(GL_QUADS)
+        glTexCoord2f(0.0, 0.0); glVertex2f(0.0, 0.0)
+        glTexCoord2f(1.0, 0.0); glVertex2f(W, 0.0)
+        glTexCoord2f(1.0, 1.0); glVertex2f(W, H)
+        glTexCoord2f(0.0, 1.0); glVertex2f(0.0, H)
+        glEnd()
 
-    glColor4f(0.85, 0.82, 0.90, strength)
-    glBegin(GL_QUADS)
-    glTexCoord2f(u_off, v_off); glVertex2f(0.0, 0.0)
-    glTexCoord2f(u_off + tiles_x, v_off); glVertex2f(W, 0.0)
-    glTexCoord2f(u_off + tiles_x, v_off + tiles_y); glVertex2f(W, H)
-    glTexCoord2f(u_off, v_off + tiles_y); glVertex2f(0.0, H)
-    glEnd()
+    if grain_strength > 0.0 and grain_tex:
+        u_off = (elapsed * 0.47) % 1.0
+        v_off = (elapsed * 0.67) % 1.0
+        tiles_x = W / 190.0
+        tiles_y = H / 190.0
+        glBindTexture(GL_TEXTURE_2D, grain_tex)
+        glColor4f(0.90, 0.88, 0.96, grain_strength)
+        glBegin(GL_QUADS)
+        glTexCoord2f(u_off, v_off); glVertex2f(0.0, 0.0)
+        glTexCoord2f(u_off + tiles_x, v_off); glVertex2f(W, 0.0)
+        glTexCoord2f(u_off + tiles_x, v_off + tiles_y); glVertex2f(W, H)
+        glTexCoord2f(u_off, v_off + tiles_y); glVertex2f(0.0, H)
+        glEnd()
 
     glPopMatrix()
     glMatrixMode(GL_PROJECTION)
@@ -601,37 +749,97 @@ def butterfly_pos(t):
     )
 
 
-def draw_butterfly_and_trail(t, bokeh_tex, trail):
+def draw_wing_mesh(side, flap_angle, wing_tex, sheen):
+    nu, nv = 10, 12
+    u = np.linspace(0.0, 1.0, nu)[:, None]
+    v = np.linspace(0.0, 1.0, nv)[None, :]
+
+    span = (0.86 * (1.0 - 0.14 * (1.0 - v) ** 2)) * u
+    chord = -0.34 + 0.66 * v - 0.08 * (u ** 2) * (1.0 - v)
+    camber = 0.18 * np.sin(u * math.pi) * (0.35 + 0.65 * v) - 0.06 * (1.0 - v) * u
+
+    glPushMatrix()
+    glRotatef(math.degrees(flap_angle), 0.0, 1.0, 0.0)
+    glBindTexture(GL_TEXTURE_2D, wing_tex)
+    glBegin(GL_QUADS)
+    for i in range(nu - 1):
+        for j in range(nv - 1):
+            pts = []
+            uvs = []
+            for di, dj in ((0, 0), (1, 0), (1, 1), (0, 1)):
+                ii, jj = i + di, j + dj
+                x = side * float(span[ii, 0])
+                y = float(chord[0, jj])
+                z = float(camber[ii, jj])
+                pts.append((x, y, z))
+                uvs.append((float(u[ii, 0]), float(v[0, jj])))
+            c = 0.86 + 0.18 * sheen * (0.4 + 0.6 * u[i, 0])
+            glColor4f(float(min(1.0, c * 0.94)), float(min(1.0, c * 0.98)), 1.0, 0.97)
+            for (px, py, pz), (tu, tv) in zip(pts, uvs):
+                glTexCoord2f(tu, tv)
+                glVertex3f(px, py, pz)
+    glEnd()
+    glPopMatrix()
+
+
+def draw_butterfly_and_trail(t, wing_tex, bokeh_tex, trail):
     pos = butterfly_pos(t)
+    yaw_deg = math.degrees(
+        math.atan2(1.90 * 0.60 * math.cos(t * 0.60), -2.25 * 0.60 * math.sin(t * 0.60))
+    )
     flap = math.sin(t * 9.5) + 0.18 * math.sin(t * 19.0)
+    sheen = 0.5 + 0.5 * math.cos(t * 2.2)
 
     glDisable(GL_LIGHTING)
     glDepthMask(GL_FALSE)
     glEnable(GL_TEXTURE_2D)
-    glBindTexture(GL_TEXTURE_2D, bokeh_tex)
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE)
+    glEnable(GL_ALPHA_TEST)
+    glAlphaFunc(GL_GREATER, 0.15)
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
+
+    glPushMatrix()
+    glTranslatef(*pos)
+    glRotatef(yaw_deg, 0.0, 0.0, 1.0)
+    glRotatef(18.0, 1.0, 0.0, 0.0)
 
     for side in (-1.0, 1.0):
-        fold = side * flap * 0.75
-        glPushMatrix()
-        glTranslatef(*pos)
-        glRotatef(math.degrees(fold), 0.0, 1.0, 0.0)
-        glBegin(GL_QUADS)
-        glColor4f(0.28, 0.68, 1.0, 0.85)
-        glTexCoord2f(0.0, 0.0); glVertex3f(0.0, -0.22, -0.14)
-        glTexCoord2f(1.0, 0.0); glVertex3f(side * 0.52, -0.24, 0.08)
-        glTexCoord2f(1.0, 1.0); glVertex3f(side * 0.48,  0.24, 0.24)
-        glTexCoord2f(0.0, 1.0); glVertex3f(0.0,  0.22,  0.14)
-        glEnd()
-        glPopMatrix()
+        fold = side * (0.32 + flap * 0.64)
+        draw_wing_mesh(side, fold, wing_tex, sheen)
 
+    glDisable(GL_TEXTURE_2D)
+    glBegin(GL_QUADS)
+    glColor4f(0.24, 0.13, 0.07, 0.99)
+    glVertex3f(-0.04, -0.36, 0.02); glVertex3f(0.04, -0.36, 0.02)
+    glColor4f(0.32, 0.18, 0.10, 0.99)
+    glVertex3f(0.055, -0.04, 0.07); glVertex3f(-0.055, -0.04, 0.07)
+    glColor4f(0.34, 0.20, 0.11, 0.99)
+    glVertex3f(-0.065, -0.04, 0.07); glVertex3f(0.065, -0.04, 0.07)
+    glColor4f(0.28, 0.16, 0.09, 0.99)
+    glVertex3f(0.05,  0.16, 0.10); glVertex3f(-0.05,  0.16, 0.10)
+    glEnd()
+
+    glLineWidth(1.6)
+    glColor4f(0.30, 0.17, 0.09, 0.98)
+    glBegin(GL_LINE_STRIP)
+    for s in (-1.0, 1.0):
+        glVertex3f(s * 0.02, 0.16, 0.10)
+        glVertex3f(s * 0.11, 0.34, 0.20)
+        glVertex3f(s * 0.21, 0.48, 0.28)
+    glEnd()
+    glLineWidth(1.0)
+    glPopMatrix()
+    glDisable(GL_ALPHA_TEST)
+
+    glEnable(GL_TEXTURE_2D)
+    glBindTexture(GL_TEXTURE_2D, bokeh_tex)
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE)
     if len(trail) > 1:
         glBegin(GL_QUADS)
         n_tr = len(trail)
         for idx, (tx, ty, tz) in enumerate(trail):
             fade = 0.05 + 0.80 * (idx / max(1, n_tr - 1))
-            r = 0.05 + 0.05 * fade
-            glColor4f(0.62 + 0.28 * fade, 0.78 + 0.18 * fade, 1.0, fade * 0.55)
+            r = 0.04 + 0.045 * fade
+            glColor4f(0.24 + 0.32 * fade, 0.68 + 0.24 * fade, 1.0, fade * 0.38)
             glTexCoord2f(0.0, 0.0); glVertex3f(tx - r, ty, tz - r)
             glTexCoord2f(1.0, 0.0); glVertex3f(tx + r, ty, tz - r)
             glTexCoord2f(1.0, 1.0); glVertex3f(tx + r, ty, tz + r)
@@ -666,7 +874,9 @@ def setup():
     pygame.display.gl_set_attribute(
         pygame.GL_CONTEXT_PROFILE_MASK, pygame.GL_CONTEXT_PROFILE_COMPATIBILITY
     )
-    pygame.display.set_caption("Blooming Particle Bouquet v3.4 | SPACE: pause, ESC: quit")
+    pygame.display.set_caption(
+        "Blooming Particle Bouquet v3.8 | SPACE: pause, G: grain, V: vignette, ESC: quit"
+    )
     pygame.display.set_mode((W, H), DOUBLEBUF | OPENGL)
     glViewport(0, 0, W, H)
     glMatrixMode(GL_PROJECTION)
@@ -686,7 +896,9 @@ def main():
     setup()
     lace_tex = create_lace_texture()
     bokeh_tex = create_bokeh_texture()
+    wing_tex = create_morpho_wing_texture()
     grain_tex = create_grain_texture()
+    vignette_tex = create_vignette_texture()
 
     specs = [
         (-0.68, -1.04,  0.26, 0.82, 0.35, "lily",           ( 62.0,  20.0,  -8.0)),
@@ -729,18 +941,27 @@ def main():
     }
 
     bloom_vbos = [
-        upload_vbo_mesh(builders[kind](scale, phase), 1.0, grain=0.075, grain_seed=3000 + idx)
+        upload_vbo_mesh(builders[kind](scale, phase), 1.0, grain=0.145, grain_seed=3000 + idx)
         for idx, (_, _, _, scale, phase, kind, _) in enumerate(specs)
     ]
     foliage_vbo = upload_vbo_mesh(
-        make_stems_and_foliage((0.0, 0.0, -1.25), specs), 1.0, grain=0.055, grain_seed=4001
+        make_stems_and_foliage((0.0, 0.0, -1.25), specs), 1.0, grain=0.10, grain_seed=4001
     )
     liner_raw, lace_raw, ribbon_raw = make_cover_meshes()
-    liner_vbo = upload_vbo_mesh(liner_raw, 0.92, grain=0.055, grain_seed=4002)
-    lace_vbo = upload_vbo_mesh(lace_raw, 0.96, grain=0.065, grain_seed=4003)
-    ribbon_vbo = upload_vbo_mesh(ribbon_raw, 0.98, grain=0.04, grain_seed=4004)
+    liner_vbo = upload_vbo_mesh(liner_raw, 0.92, grain=0.10, grain_seed=4002)
+    lace_vbo = upload_vbo_mesh(lace_raw, 0.96, grain=0.11, grain_seed=4003)
+    ribbon_vbo = upload_vbo_mesh(ribbon_raw, 0.98, grain=0.075, grain_seed=4004)
 
     mote_pts, mote_cols, mote_phases = make_motes()
+
+    grain_modes = [
+        ("Balanced", 0.115),
+        ("Strong", 0.18),
+        ("Heavy", 0.26),
+        ("Off", 0.0),
+    ]
+    grain_idx = 0
+    show_vignette = True
 
     trail = []
     clock = pygame.time.Clock()
@@ -764,6 +985,12 @@ def main():
                     running = False
                 elif event.key == K_SPACE:
                     paused = not paused
+                elif event.key == K_g:
+                    grain_idx = (grain_idx + 1) % len(grain_modes)
+                    print(f"[Grain]: {grain_modes[grain_idx][0]}")
+                elif event.key == K_v:
+                    show_vignette = not show_vignette
+                    print(f"[Vignette]: {'On' if show_vignette else 'Off'}")
 
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
         glLoadIdentity()
@@ -801,10 +1028,11 @@ def main():
 
         glPushMatrix()
         glRotatef(-elapsed * 7.0, 0.0, 0.0, 1.0)
-        draw_butterfly_and_trail(elapsed, bokeh_tex, trail)
+        draw_butterfly_and_trail(elapsed, wing_tex, bokeh_tex, trail)
         glPopMatrix()
 
-        draw_screen_grain(grain_tex, elapsed, strength=0.055)
+        _, grain_strength = grain_modes[grain_idx]
+        draw_screen_post(grain_tex, vignette_tex, elapsed, grain_strength, show_vignette)
 
         pygame.display.flip()
 
