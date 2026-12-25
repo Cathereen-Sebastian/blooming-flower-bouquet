@@ -31,13 +31,13 @@ AUDIO_FILE = "song.mp3"  # Place your .mp3/.wav/.ogg next to this script
 
 # Replace these timestamps with values printed by pressing T during playback
 LYRIC_CUES = [
-    (0.00,  4.80, "How could this mean anything, anything else"),
-    (4.80,  9.40, "When all I dream of is your eyes"),
-    (9.40, 13.60, "All I long for is your touch"),
-    (13.60, 20.99, "And, Darlin', something tells me it's enough, hmmm"),
-    (21.00, 23.40, "You can say that I'm a fool"),
-    (23.40, 26.40, "And I don't know very much"),
-    (26.40, 33.10, "But I think they call this LOVE...."),
+    (0.00,  4.97, "How could this mean anything, anything else"),
+    (4.97,  9.40, "When all I dream of is your eyes"),
+    (9.40, 13.32, "All I long for is your touch"),
+    (13.32, 20.25, "And, Darlin', something tells me it's enough, hmmm"),
+    (20.25, 23.50, "You can say that I'm a fool"),
+    (23.50, 26.71, "And I don't know very much"),
+    (26.71, 33.10, "But I think they call this LOVE...."),
 ]
 SONG_LOOP_LEN = max(end for _, end, _ in LYRIC_CUES)
 SONG_BPM = 78.0
