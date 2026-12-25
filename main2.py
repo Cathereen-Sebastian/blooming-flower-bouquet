@@ -4,17 +4,118 @@ import os
 import sys
 import numpy as np
 import pygame
-from pygame.locals import DOUBLEBUF, OPENGL, QUIT, KEYDOWN, K_ESCAPE, K_SPACE, K_g, K_v
+from pygame.locals import (
+    DOUBLEBUF,
+    OPENGL,
+    QUIT,
+    KEYDOWN,
+    K_ESCAPE,
+    K_SPACE,
+    K_g,
+    K_v,
+    K_l,
+    K_t,
+)
 from OpenGL.GL import *
 from OpenGL.GLU import *
 
-# Blooming Particle Bouquet v3.8
-# - Point-cloud / stippled-mesh granulate inspired by the particle bouquet script (slightly less heavy)
-# - Brown segmented butterfly body & curved antennae + Morpho wing texture (optional local image override)
-# - Toggleable grain (G) and soft radial vignette (V)
+# Blooming Particle Bouquet v4.11
+# - Audio-synced playback via pygame.mixer.music (falls back silently if file missing)
+# - Press T while playing to print exact cue timestamps for your audio file
+# - Alternating zigzag calligraphy lyrics across the bouquet (wrapped, full 64px font)
 
 W, H = 1100, 760
 RNG = np.random.default_rng(12)
+
+AUDIO_FILE = "song.mp3"  # Place your .mp3/.wav/.ogg next to this script
+
+# Replace these timestamps with values printed by pressing T during playback
+LYRIC_CUES = [
+    (0.00,  4.80, "How could this mean anything, anything else"),
+    (4.80,  9.40, "When all I dream of is your eyes"),
+    (9.40, 13.60, "All I long for is your touch"),
+    (13.60, 20.99, "And, Darlin', something tells me it's enough, hmmm"),
+    (21.00, 23.40, "You can say that I'm a fool"),
+    (23.40, 26.40, "And I don't know very much"),
+    (26.40, 33.10, "But I think they call this LOVE...."),
+]
+SONG_LOOP_LEN = max(end for _, end, _ in LYRIC_CUES)
+SONG_BPM = 78.0
+
+
+
+
+def init_audio():
+    """Loads AUDIO_FILE from the script directory if present."""
+    try:
+        pygame.mixer.init()
+    except pygame.error as exc:
+        print(f"[Audio]: mixer init failed ({exc}), using clock fallback.")
+        return False
+
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    audio_path = os.path.join(base_dir, AUDIO_FILE)
+    if not os.path.exists(audio_path):
+        print(f"[Audio]: '{AUDIO_FILE}' not found; using clock fallback.")
+        return False
+
+    try:
+        pygame.mixer.music.load(audio_path)
+        pygame.mixer.music.play(-1)
+        print(f"[Audio]: playing '{AUDIO_FILE}'")
+        return True
+    except pygame.error as exc:
+        print(f"[Audio]: failed to load '{AUDIO_FILE}' ({exc}); using clock fallback.")
+        return False
+
+
+def get_audio_time(audio_ready, fallback_elapsed, loop_offset, last_raw_pos):
+    """Returns continuous playback time in seconds, handling mixer loops."""
+    if not audio_ready:
+        return fallback_elapsed, loop_offset, last_raw_pos
+
+    raw_ms = pygame.mixer.music.get_pos()
+    if raw_ms < 0:
+        return fallback_elapsed, loop_offset, last_raw_pos
+
+    raw_sec = raw_ms / 1000.0
+    if last_raw_pos is not None and raw_sec + 0.25 < last_raw_pos:
+        loop_offset += SONG_LOOP_LEN
+    return loop_offset + raw_sec, loop_offset, raw_sec
+
+
+def load_lyric_font(size=64):
+    """Loads Runethia calligraphy font if present, with a flowing script fallback."""
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    for candidate in (
+        "Runethia.ttf",
+        "Runethia.otf",
+        "runethia.ttf",
+        "runethia.otf",
+        os.path.join("fonts", "Runethia.ttf"),
+        os.path.join("fonts", "Runethia.otf"),
+    ):
+        path = os.path.join(base_dir, candidate)
+        if os.path.exists(path):
+            return pygame.font.Font(path, size)
+
+    for name in (
+        "runethia",
+        "snell roundhand",
+        "brush script mt",
+        "lucidacalligraphy",
+        "monotype corsiva",
+        "georgia",
+    ):
+        matched = pygame.font.match_font(name, italic=True)
+        if matched:
+            f = pygame.font.Font(matched, size)
+            f.set_italic(True)
+            return f
+
+    f = pygame.font.Font(None, size + 6)
+    f.set_italic(True)
+    return f
 
 
 def normalize_rows(v):
@@ -82,7 +183,6 @@ def merge_meshes(parts):
 
 
 def apply_granulate(verts, cols, amount=0.14, seed=2026):
-    """Balanced organic granules: slightly softer than v3.7, keeping a stippled feel."""
     if amount <= 0.0:
         return np.clip(cols, 0.0, 1.0).astype(np.float32)
     rng = np.random.default_rng(seed)
@@ -533,24 +633,245 @@ def create_vignette_texture(size=256):
     return tex_id
 
 
-def draw_screen_post(grain_tex, vignette_tex, elapsed, grain_strength, show_vignette):
+def get_active_cue_and_text(song_t):
+    wrapped_t = song_t % SONG_LOOP_LEN
+    for idx, (start, end, line) in enumerate(LYRIC_CUES):
+        if start <= wrapped_t < end:
+            dur = max(0.2, end - start)
+            type_window = dur * 0.82
+            progress = min(1.0, max(0.0, (wrapped_t - start) / type_window))
+            chars_shown = max(1, int(progress * len(line)))
+            return idx, line, line[:chars_shown]
+    last_idx = len(LYRIC_CUES) - 1
+    _, _, last_line = LYRIC_CUES[last_idx]
+    return last_idx, last_line, last_line
+
+
+def build_zigzag_chunks(full_line, typed_line):
+    words = full_line.split()
+    if not words:
+        return []
+
+    chunks_full = []
+    i = 0
+    while i < len(words):
+        rem = len(words) - i
+        if rem == 3 and len(chunks_full) == 0:
+            chunks_full.append(" ".join(words[i : i + 2]))
+            i += 2
+        elif rem <= 2:
+            chunks_full.append(" ".join(words[i:]))
+            break
+        else:
+            chunks_full.append(" ".join(words[i : i + 2]))
+            i += 2
+
+    if len(chunks_full) == 1 and len(words) >= 2:
+        mid = len(words) // 2
+        chunks_full = [" ".join(words[:mid]), " ".join(words[mid:])]
+
+    n_typed = len(typed_line)
+    cursor = 0
+    result = []
+    for idx, chunk in enumerate(chunks_full):
+        if n_typed <= cursor:
+            shown = ""
+            frac = 0.0
+        else:
+            take = min(len(chunk), n_typed - cursor)
+            shown = chunk[:take]
+            frac = take / float(max(1, len(chunk)))
+        side = "left" if (idx % 2 == 0) else "right"
+        result.append((side, shown, frac))
+        cursor += len(chunk) + 1
+    return result
+
+
+def wrap_chunk_lines(font, text, max_w):
+    if not text:
+        return []
+    words = text.split()
+    rows = []
+    cur = []
+    for w in words:
+        trial = " ".join(cur + [w])
+        if font.size(trial)[0] <= max_w or not cur:
+            cur.append(w)
+        else:
+            rows.append(" ".join(cur))
+            cur = [w]
+    if cur:
+        rows.append(" ".join(cur))
+    return rows
+
+
+def draw_beside_bouquet_lyrics(font, song_t, beat_pulse, show_lyrics):
+    if not show_lyrics or font is None:
+        return
+
+    active_idx, line, typed_line = get_active_cue_and_text(song_t)
+    chunks = build_zigzag_chunks(line, typed_line)
+
+    line_colors = [
+        (255, 210, 236),
+        (222, 208, 255),
+        (255, 238, 220),
+        (190, 232, 255),
+        (255, 192, 230),
+        (255, 228, 242),
+    ]
+    color = line_colors[active_idx % len(line_colors)]
+    glow_color = (
+        min(255, int(color[0] * 0.72)),
+        min(255, int(color[1] * 0.48)),
+        min(255, int(color[2] * 0.85)),
+    )
+
     glDisable(GL_LIGHTING)
     glDisable(GL_DEPTH_TEST)
     glEnable(GL_TEXTURE_2D)
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
 
-    glMatrixMode(GL_PROJECTION)
-    glPushMatrix()
-    glLoadIdentity()
-    gluOrtho2D(0.0, W, 0.0, H)
+    glMatrixMode(GL_PROJECTION); glPushMatrix(); glLoadIdentity(); gluOrtho2D(0.0, W, 0.0, H)
+    glMatrixMode(GL_MODELVIEW); glPushMatrix(); glLoadIdentity()
 
-    glMatrixMode(GL_MODELVIEW)
-    glPushMatrix()
-    glLoadIdentity()
+    left_anchor_x = 345.0
+    right_anchor_x = W - 345.0
+    max_panel_w = 315.0
+    top_y = H * 0.84 + beat_pulse * 3.0
+    row_step = font.get_linesize() * 0.86
+    beat_scale = 1.0 + 0.018 * beat_pulse
+    base_alpha = 0.95 + 0.05 * beat_pulse
+
+    def upload_text_tex(text, col):
+        surf = font.render(text, True, col)
+        rgba = pygame.image.tostring(surf, "RGBA", True)
+        sw, sh = surf.get_size()
+        tex_id = glGenTextures(1)
+        glBindTexture(GL_TEXTURE_2D, tex_id)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR)
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, sw, sh, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba)
+        glBindTexture(GL_TEXTURE_2D, 0)
+        return tex_id, sw, sh
+
+    y_cursor = top_y
+    for side, text, frac in chunks:
+        if not text:
+            continue
+        rows = wrap_chunk_lines(font, text, max_panel_w)
+        fade_in = min(1.0, 0.35 + 0.65 * (frac ** 0.6))
+        alpha = base_alpha * fade_in
+
+        for row in rows:
+            if y_cursor - font.get_linesize() * beat_scale < 65.0:
+                break
+            tex_fg, sw, sh = upload_text_tex(row, color)
+            tex_gl, _, _ = upload_text_tex(row, glow_color)
+            w = sw * beat_scale
+            h = sh * beat_scale
+
+            if side == "left":
+                x0 = max(18.0, left_anchor_x - w)
+                x1 = x0 + w
+            else:
+                x0 = right_anchor_x
+                x1 = min(W - 18.0, x0 + w)
+                w = x1 - x0
+            y1 = y_cursor
+            y0 = y1 - h
+
+            glDisable(GL_TEXTURE_2D)
+            glColor4f(0.025, 0.012, 0.048, 0.34 * fade_in)
+            pad_x, pad_y = 12.0, 4.0
+            glBegin(GL_QUADS)
+            glVertex2f(x0 - pad_x, y0 - pad_y)
+            glVertex2f(x1 + pad_x, y0 - pad_y)
+            glVertex2f(x1 + pad_x, y1 + pad_y)
+            glVertex2f(x0 - pad_x, y1 + pad_y)
+            glEnd()
+            glEnable(GL_TEXTURE_2D)
+
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE)
+            glBindTexture(GL_TEXTURE_2D, tex_gl)
+            glColor4f(1.0, 1.0, 1.0, 0.32 * alpha)
+            for ox, oy in ((-3.0, 0.0), (3.0, 0.0), (0.0, -3.0), (0.0, 3.0)):
+                glBegin(GL_QUADS)
+                glTexCoord2f(0.0, 0.0); glVertex2f(x0 + ox, y0 + oy)
+                glTexCoord2f(1.0, 0.0); glVertex2f(x1 + ox, y0 + oy)
+                glTexCoord2f(1.0, 1.0); glVertex2f(x1 + ox, y1 + oy)
+                glTexCoord2f(0.0, 1.0); glVertex2f(x0 + ox, y1 + oy)
+                glEnd()
+
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
+            glBindTexture(GL_TEXTURE_2D, tex_fg)
+            glColor4f(1.0, 1.0, 1.0, alpha)
+            glBegin(GL_QUADS)
+            glTexCoord2f(0.0, 0.0); glVertex2f(x0, y0)
+            glTexCoord2f(1.0, 0.0); glVertex2f(x1, y0)
+            glTexCoord2f(1.0, 1.0); glVertex2f(x1, y1)
+            glTexCoord2f(0.0, 1.0); glVertex2f(x0, y1)
+            glEnd()
+
+            glBindTexture(GL_TEXTURE_2D, 0)
+            glDeleteTextures([tex_fg, tex_gl])
+            y_cursor -= row_step
+
+    glPopMatrix(); glMatrixMode(GL_PROJECTION); glPopMatrix(); glMatrixMode(GL_MODELVIEW)
+    glDisable(GL_TEXTURE_2D)
+    glEnable(GL_DEPTH_TEST)
+    glEnable(GL_LIGHTING)
+
+
+def draw_rhythm_bars(song_t, beat_pulse, show_lyrics):
+    if not show_lyrics:
+        return
+    glDisable(GL_LIGHTING)
+    glDisable(GL_DEPTH_TEST)
+    glDisable(GL_TEXTURE_2D)
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE)
+
+    glMatrixMode(GL_PROJECTION); glPushMatrix(); glLoadIdentity(); gluOrtho2D(0.0, W, 0.0, H)
+    glMatrixMode(GL_MODELVIEW); glPushMatrix(); glLoadIdentity()
+
+    n_bars = 28
+    span_w = 420.0
+    start_x = (W - span_w) * 0.5
+    base_y = 22.0
+    bar_w = (span_w / n_bars) * 0.55
+
+    glBegin(GL_QUADS)
+    for i in range(n_bars):
+        norm = (i / (n_bars - 1)) * 2.0 - 1.0
+        env = max(0.15, 1.0 - 0.65 * (norm * norm))
+        wave = 0.5 + 0.5 * math.sin(song_t * 4.2 + i * 0.48)
+        h_bar = (6.0 + 26.0 * wave * env) * (0.65 + 0.55 * beat_pulse)
+        x0 = start_x + i * (span_w / n_bars)
+        glColor4f(0.95, 0.52, 0.78, 0.22 + 0.24 * wave)
+        glVertex2f(x0, base_y)
+        glVertex2f(x0 + bar_w, base_y)
+        glColor4f(0.45, 0.78, 1.0, 0.06)
+        glVertex2f(x0 + bar_w, base_y + h_bar)
+        glVertex2f(x0, base_y + h_bar)
+    glEnd()
+
+    glPopMatrix(); glMatrixMode(GL_PROJECTION); glPopMatrix(); glMatrixMode(GL_MODELVIEW)
+    glEnable(GL_DEPTH_TEST)
+    glEnable(GL_LIGHTING)
+
+
+def draw_screen_post(grain_tex, vignette_tex, song_t, grain_strength, show_vignette, beat_pulse):
+    glDisable(GL_LIGHTING)
+    glDisable(GL_DEPTH_TEST)
+    glEnable(GL_TEXTURE_2D)
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
+
+    glMatrixMode(GL_PROJECTION); glPushMatrix(); glLoadIdentity(); gluOrtho2D(0.0, W, 0.0, H)
+    glMatrixMode(GL_MODELVIEW); glPushMatrix(); glLoadIdentity()
 
     if show_vignette and vignette_tex:
         glBindTexture(GL_TEXTURE_2D, vignette_tex)
-        glColor4f(1.0, 1.0, 1.0, 0.88)
+        glColor4f(1.0, 1.0, 1.0, 0.84 + 0.08 * (1.0 - beat_pulse))
         glBegin(GL_QUADS)
         glTexCoord2f(0.0, 0.0); glVertex2f(0.0, 0.0)
         glTexCoord2f(1.0, 0.0); glVertex2f(W, 0.0)
@@ -559,8 +880,8 @@ def draw_screen_post(grain_tex, vignette_tex, elapsed, grain_strength, show_vign
         glEnd()
 
     if grain_strength > 0.0 and grain_tex:
-        u_off = (elapsed * 0.47) % 1.0
-        v_off = (elapsed * 0.67) % 1.0
+        u_off = (song_t * 0.47) % 1.0
+        v_off = (song_t * 0.67) % 1.0
         tiles_x = W / 190.0
         tiles_y = H / 190.0
         glBindTexture(GL_TEXTURE_2D, grain_tex)
@@ -572,11 +893,7 @@ def draw_screen_post(grain_tex, vignette_tex, elapsed, grain_strength, show_vign
         glTexCoord2f(u_off, v_off + tiles_y); glVertex2f(0.0, H)
         glEnd()
 
-    glPopMatrix()
-    glMatrixMode(GL_PROJECTION)
-    glPopMatrix()
-    glMatrixMode(GL_MODELVIEW)
-
+    glPopMatrix(); glMatrixMode(GL_PROJECTION); glPopMatrix(); glMatrixMode(GL_MODELVIEW)
     glBindTexture(GL_TEXTURE_2D, 0)
     glDisable(GL_TEXTURE_2D)
     glEnable(GL_DEPTH_TEST)
@@ -718,17 +1035,17 @@ def make_motes():
     return pts, pal[RNG.integers(0, len(pal), n)], phases
 
 
-def draw_motes(pts, cols, phases, elapsed, bokeh_tex):
+def draw_motes(pts, cols, phases, song_t, bokeh_tex, beat_pulse):
     glDisable(GL_LIGHTING)
     glDepthMask(GL_FALSE)
     glEnable(GL_TEXTURE_2D)
     glBindTexture(GL_TEXTURE_2D, bokeh_tex)
     glBlendFunc(GL_SRC_ALPHA, GL_ONE)
-    twinkle = 0.45 + 0.55 * np.sin(elapsed * 2.1 + phases)
-    r = 0.065
+    twinkle = 0.45 + 0.55 * np.sin(song_t * 2.1 + phases)
+    r = 0.065 * (0.9 + 0.25 * beat_pulse)
 
     glBegin(GL_QUADS)
-    for (x, y, z), (cr, cg, cb), a in zip(pts, cols, twinkle * 0.45):
+    for (x, y, z), (cr, cg, cb), a in zip(pts, cols, twinkle * (0.40 + 0.18 * beat_pulse)):
         glColor4f(float(cr), float(cg), float(cb), float(a))
         glTexCoord2f(0.0, 0.0); glVertex3f(x - r, y, z - r)
         glTexCoord2f(1.0, 0.0); glVertex3f(x + r, y, z - r)
@@ -871,11 +1188,12 @@ def setup_lighting():
 
 def setup():
     pygame.init()
+    pygame.font.init()
     pygame.display.gl_set_attribute(
         pygame.GL_CONTEXT_PROFILE_MASK, pygame.GL_CONTEXT_PROFILE_COMPATIBILITY
     )
     pygame.display.set_caption(
-        "Blooming Particle Bouquet v3.8 | SPACE: pause, G: grain, V: vignette, ESC: quit"
+        "Blooming Particle Bouquet v4.11 | SPACE: pause, T: cue time, G: grain, V: vignette, L: lyrics"
     )
     pygame.display.set_mode((W, H), DOUBLEBUF | OPENGL)
     glViewport(0, 0, W, H)
@@ -894,6 +1212,9 @@ def setup():
 
 def main():
     setup()
+    audio_ready = init_audio()
+    lyric_font = load_lyric_font(size=64)
+
     lace_tex = create_lace_texture()
     bokeh_tex = create_bokeh_texture()
     wing_tex = create_morpho_wing_texture()
@@ -962,20 +1283,30 @@ def main():
     ]
     grain_idx = 0
     show_vignette = True
+    show_lyrics = True
 
     trail = []
     clock = pygame.time.Clock()
     running = True
     paused = False
     elapsed = 0.0
+    song_t = 0.0
+    loop_offset = 0.0
+    last_raw_pos = None
 
     while running:
         dt = clock.tick(60) / 1000.0
         if not paused:
             elapsed += dt
-            trail.append(butterfly_pos(elapsed))
+            song_t, loop_offset, last_raw_pos = get_audio_time(
+                audio_ready, elapsed, loop_offset, last_raw_pos
+            )
+            trail.append(butterfly_pos(song_t))
             if len(trail) > 55:
                 trail.pop(0)
+
+        beat_phase = (song_t * (SONG_BPM / 60.0)) % 1.0
+        beat_pulse = math.exp(-beat_phase * 5.2)
 
         for event in pygame.event.get():
             if event.type == QUIT:
@@ -985,22 +1316,35 @@ def main():
                     running = False
                 elif event.key == K_SPACE:
                     paused = not paused
+                    if audio_ready:
+                        if paused:
+                            pygame.mixer.music.pause()
+                        else:
+                            pygame.mixer.music.unpause()
+                elif event.key == K_t:
+                    print(f"[Cue Timestamp]: {song_t:.2f}s")
                 elif event.key == K_g:
                     grain_idx = (grain_idx + 1) % len(grain_modes)
                     print(f"[Grain]: {grain_modes[grain_idx][0]}")
                 elif event.key == K_v:
                     show_vignette = not show_vignette
                     print(f"[Vignette]: {'On' if show_vignette else 'Off'}")
+                elif event.key == K_l:
+                    show_lyrics = not show_lyrics
+                    print(f"[Lyrics]: {'On' if show_lyrics else 'Off'}")
 
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
         glLoadIdentity()
         gluLookAt(0.0, -9.8, 1.35, 0.0, 0.0, 0.10, 0.0, 0.0, 1.0)
 
-        draw_motes(mote_pts, mote_cols, mote_phases, elapsed, bokeh_tex)
+        _, grain_strength = grain_modes[grain_idx]
+        draw_screen_post(grain_tex, vignette_tex, song_t, grain_strength, show_vignette, beat_pulse)
+
+        draw_motes(mote_pts, mote_cols, mote_phases, song_t, bokeh_tex, beat_pulse)
 
         glPushMatrix()
-        glRotatef(math.sin(elapsed * 0.55) * 12.0, 0.0, 0.0, 1.0)
-        glTranslatef(0.0, 0.0, math.sin(elapsed * 1.2) * 0.03)
+        glRotatef(math.sin(song_t * 0.55) * 12.0, 0.0, 0.0, 1.0)
+        glTranslatef(0.0, 0.0, math.sin(song_t * 1.2) * 0.03 + beat_pulse * 0.025)
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
 
         draw_vbo_mesh(liner_vbo, shininess=12.0, spec=(0.12, 0.08, 0.14))
@@ -1010,8 +1354,10 @@ def main():
             glPushMatrix()
             glTranslatef(x, y, z)
             glRotatef(yz, 0.0, 0.0, 1.0)
-            glRotatef(px + math.sin(elapsed * 1.3 + phase) * 2.5, 1.0, 0.0, 0.0)
-            glRotatef(ry + math.cos(elapsed * 1.0 + phase * 0.8) * 2.5, 0.0, 1.0, 0.0)
+            glRotatef(px + math.sin(song_t * 1.3 + phase) * 2.5, 1.0, 0.0, 0.0)
+            glRotatef(ry + math.cos(song_t * 1.0 + phase * 0.8) * 2.5, 0.0, 1.0, 0.0)
+            s_pulse = 1.0 + 0.022 * beat_pulse
+            glScalef(s_pulse, s_pulse, s_pulse)
             if kind == "lily":
                 draw_vbo_mesh(vbo_mesh, shininess=18.0, spec=(0.08, 0.06, 0.09))
             else:
@@ -1027,15 +1373,17 @@ def main():
         glPopMatrix()
 
         glPushMatrix()
-        glRotatef(-elapsed * 7.0, 0.0, 0.0, 1.0)
-        draw_butterfly_and_trail(elapsed, wing_tex, bokeh_tex, trail)
+        glRotatef(-song_t * 7.0, 0.0, 0.0, 1.0)
+        draw_butterfly_and_trail(song_t, wing_tex, bokeh_tex, trail)
         glPopMatrix()
 
-        _, grain_strength = grain_modes[grain_idx]
-        draw_screen_post(grain_tex, vignette_tex, elapsed, grain_strength, show_vignette)
+        draw_beside_bouquet_lyrics(lyric_font, song_t, beat_pulse, show_lyrics)
+        draw_rhythm_bars(song_t, beat_pulse, show_lyrics)
 
         pygame.display.flip()
 
+    if audio_ready:
+        pygame.mixer.music.stop()
     pygame.quit()
     sys.exit()
 
